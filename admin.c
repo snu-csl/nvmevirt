@@ -52,6 +52,23 @@ static void __nvmev_admin_create_cq(int eid)
 	unsigned int num_pages, i;
 	int dbs_idx;
 
+	/*
+	 * NVMeVirt only supports physically-contiguous queues, and cqid must be a
+	 * valid index into nvmev_vdev->cqes[NR_MAX_IO_QUEUE + 1]. These fields are
+	 * taken straight from the host SQ entry; a missing PHYS_CONTIG flag used
+	 * to hit WARN_ON() (which wedges the device under panic_on_warn) and an
+	 * out-of-range cqid indexed cqes[] out of bounds. Reject both with the
+	 * appropriate error status instead.
+	 */
+	if (!(cmd->cq_flags & NVME_QUEUE_PHYS_CONTIG)) {
+		__make_cq_entry(eid, NVME_SC_INVALID_FIELD | NVME_SC_DNR);
+		return;
+	}
+	if (cmd->cqid == 0 || cmd->cqid > NR_MAX_IO_QUEUE) {
+		__make_cq_entry(eid, NVME_SC_QID_INVALID | NVME_SC_DNR);
+		return;
+	}
+
 	cq = kzalloc(sizeof(struct nvmev_completion_queue), GFP_KERNEL);
 
 	cq->qid = cmd->cqid;
@@ -72,8 +89,7 @@ static void __nvmev_admin_create_cq(int eid)
 	mutex_init(&cq->irq_lock);
 
 	/* TODO Physically non-contiguous prp list */
-	cq->phys_contig = cmd->cq_flags & NVME_QUEUE_PHYS_CONTIG ? true : false;
-	WARN_ON(!cq->phys_contig);
+	cq->phys_contig = true;
 
 	num_pages = DIV_ROUND_UP(cq->queue_size * sizeof(struct nvme_completion), PAGE_SIZE);
 	cq->cq = kzalloc(sizeof(struct nvme_completion *) * num_pages, GFP_KERNEL);
@@ -125,6 +141,27 @@ static void __nvmev_admin_create_sq(int eid)
 	unsigned int num_pages, i;
 	int dbs_idx;
 
+	/*
+	 * As with Create CQ: only physically-contiguous queues are supported,
+	 * sqid must index nvmev_vdev->sqes[NR_MAX_IO_QUEUE + 1], and the SQ must
+	 * be bound to an already-created CQ. Validate all three (previously
+	 * unchecked: WARN_ON for non-contig, OOB sqes[]/cqes[] index, dangling
+	 * CQ reference) before allocating.
+	 */
+	if (!(cmd->sq_flags & NVME_QUEUE_PHYS_CONTIG)) {
+		__make_cq_entry(eid, NVME_SC_INVALID_FIELD | NVME_SC_DNR);
+		return;
+	}
+	if (cmd->sqid == 0 || cmd->sqid > NR_MAX_IO_QUEUE) {
+		__make_cq_entry(eid, NVME_SC_QID_INVALID | NVME_SC_DNR);
+		return;
+	}
+	if (cmd->cqid == 0 || cmd->cqid > NR_MAX_IO_QUEUE ||
+	    nvmev_vdev->cqes[cmd->cqid] == NULL) {
+		__make_cq_entry(eid, NVME_SC_CQ_INVALID | NVME_SC_DNR);
+		return;
+	}
+
 	sq = kzalloc(sizeof(struct nvmev_submission_queue), GFP_KERNEL);
 
 	sq->qid = cmd->sqid;
@@ -134,8 +171,7 @@ static void __nvmev_admin_create_sq(int eid)
 	sq->queue_size = cmd->qsize + 1;
 
 	/* TODO Physically non-contiguous prp list */
-	sq->phys_contig = (cmd->sq_flags & NVME_QUEUE_PHYS_CONTIG) ? true : false;
-	WARN_ON(!sq->phys_contig);
+	sq->phys_contig = true;
 
 	num_pages = DIV_ROUND_UP(sq->queue_size * sizeof(struct nvme_command), PAGE_SIZE);
 	sq->sq = kzalloc(sizeof(struct nvme_command *) * num_pages, GFP_KERNEL);

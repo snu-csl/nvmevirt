@@ -13,6 +13,18 @@
 	(page_address(pfn_to_page(prp >> PAGE_SHIFT) + offset) + (prp & ~PAGE_MASK))
 #define prp_address(prp) prp_address_offset(prp, 0)
 
+/*
+ * NSIDs are 1-based and the controller backs only @nvmev_vdev->nr_ns of them
+ * (@nvmev_vdev->ns[] holds exactly that many elements). A host can legitimately
+ * issue Identify / I-O for an unbacked or broadcast NSID (e.g. while rescanning),
+ * so every nvmev_vdev->ns[nsid] access must validate the host-supplied NSID
+ * first -- otherwise it indexes ns[] out of bounds.
+ */
+static inline bool __nvmev_admin_nsid_valid(u32 nsid)
+{
+	return nsid >= 1 && nsid <= nvmev_vdev->nr_ns;
+}
+
 static void __make_cq_entry_results(int eid, u16 ret, u32 result0, u32 result1)
 {
 	struct nvmev_admin_queue *queue = nvmev_vdev->admin_q;
@@ -273,6 +285,17 @@ static void __nvmev_admin_identify_namespace(int eid)
 	ns = prp_address(cmd->prp1);
 	memset(ns, 0x0, PAGE_SIZE);
 
+	if (!__nvmev_admin_nsid_valid(cmd->nsid)) {
+		/*
+		 * Inactive/invalid NSID: per the NVMe spec the controller returns
+		 * a zero-filled Identify Namespace structure (the host treats a
+		 * zero NSZE as "namespace not present"). The buffer is already
+		 * zeroed above, so just complete successfully.
+		 */
+		__make_cq_entry(eid, NVME_SC_SUCCESS);
+		return;
+	}
+
 	ns->lbaf[0].ms = 0;
 	ns->lbaf[0].ds = 9;
 	ns->lbaf[0].rp = NVME_LBAF_RP_GOOD;
@@ -349,6 +372,12 @@ static void __nvmev_admin_identify_namespace_desc(int eid)
 	ns_desc = prp_address(cmd->prp1);
 	memset(ns_desc, 0x00, sizeof(*ns_desc));
 
+	if (!__nvmev_admin_nsid_valid(cmd->nsid)) {
+		/* Inactive/invalid NSID: return an empty descriptor list. */
+		__make_cq_entry(eid, NVME_SC_SUCCESS);
+		return;
+	}
+
 	ns_desc->nidt = NVME_NIDT_CSI;
 	ns_desc->nidl = 1;
 
@@ -363,14 +392,22 @@ static void __nvmev_admin_identify_zns_namespace(int eid)
 	struct nvme_identify *cmd = &sq_entry(eid).identify;
 	struct nvme_id_zns_ns *ns;
 	int nsid = cmd->nsid - 1;
-	struct zns_ftl *zns_ftl = (struct zns_ftl *)nvmev_vdev->ns[nsid].ftls;
-	struct znsparams *zpp = &zns_ftl->zp;
+	struct zns_ftl *zns_ftl;
+	struct znsparams *zpp;
+
+	if (!__nvmev_admin_nsid_valid(cmd->nsid)) {
+		__make_cq_entry(eid, NVME_SC_INVALID_NS | NVME_SC_DNR);
+		return;
+	}
 
 	if (NS_SSD_TYPE(nsid) != SSD_TYPE_ZNS) {
 		__make_cq_entry(eid, NVME_SC_SUCCESS);
 		return;
 	}
 	BUG_ON(nvmev_vdev->ns[nsid].csi != NVME_CSI_ZNS);
+
+	zns_ftl = (struct zns_ftl *)nvmev_vdev->ns[nsid].ftls;
+	zpp = &zns_ftl->zp;
 
 	ns = prp_address(cmd->prp1);
 	memset(ns, 0x00, sizeof(*ns));

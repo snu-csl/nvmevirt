@@ -448,7 +448,7 @@ static size_t __nvmev_proc_io(int sqid, int sq_entry, size_t *io_size)
 #else
 	uint32_t nsid = cmd->common.nsid - 1;
 #endif
-	struct nvmev_ns *ns = &nvmev_vdev->ns[nsid];
+	struct nvmev_ns *ns;
 
 	struct nvmev_request req = {
 		.cmd = cmd,
@@ -459,6 +459,23 @@ static size_t __nvmev_proc_io(int sqid, int sq_entry, size_t *io_size)
 		.nsecs_target = nsecs_start,
 		.status = NVME_SC_SUCCESS,
 	};
+
+#if (BASE_SSD != KV_PROTOTYPE)
+	/*
+	 * NSIDs are 1-based; nvmev_vdev->ns[] only backs nr_ns of them. A host
+	 * can legitimately submit I/O for an unbacked/broadcast NSID (e.g. right
+	 * after a rescan), so validate the host-supplied NSID before indexing
+	 * ns[] -- otherwise ns[nsid] reads out of bounds and ns->proc_io_cmd is
+	 * called through a garbage function pointer.
+	 */
+	if (cmd->common.nsid < 1 || cmd->common.nsid > nvmev_vdev->nr_ns) {
+		ret.status = NVME_SC_INVALID_NS | NVME_SC_DNR;
+		*io_size = 0;
+		__enqueue_io_req(sqid, sq->cqid, sq_entry, nsecs_start, &ret);
+		return true;
+	}
+#endif
+	ns = &nvmev_vdev->ns[nsid];
 
 #ifdef PERF_DEBUG
 	unsigned long long prev_clock = local_clock();

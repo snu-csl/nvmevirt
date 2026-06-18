@@ -57,11 +57,32 @@ static unsigned int __do_perform_io(int sqid, int sq_entry)
 	u64 paddr;
 	u64 *paddr_list = NULL;
 	size_t nsid = cmd->nsid - 1; // 0-based
+	u64 ns_size;
 	bool is_paddr_memremap = false;
 
 	offset = __cmd_io_offset(cmd);
 	length = __cmd_io_size(cmd);
 	remaining = length;
+
+	/*
+	 * offset/length come straight from the host-supplied SLBA and transfer
+	 * length. A normal block-layer I/O is bounded by the disk capacity, but a
+	 * raw passthrough command (or a malformed/forged SQ entry) can point past
+	 * the mapped backing store. Reject anything outside [0, ns_size) before
+	 * touching nvmev_vdev->ns[nsid].mapped, otherwise the memcpy below does a
+	 * wild read/write of kernel memory. (nsid == (size_t)-1 for cmd->nsid 0
+	 * is caught by the first comparison.)
+	 */
+	if (nsid >= nvmev_vdev->nr_ns) {
+		NVMEV_ERROR("%s: invalid nsid %lu\n", __func__, nsid);
+		return 0;
+	}
+	ns_size = nvmev_vdev->ns[nsid].size;
+	if (offset >= ns_size || length > ns_size - offset) {
+		NVMEV_ERROR("%s: io range [%lu, %lu) out of bounds (ns size %llu)\n",
+			    __func__, offset, offset + length, ns_size);
+		return 0;
+	}
 
 	while (remaining) {
 		size_t io_size;
@@ -80,8 +101,15 @@ static unsigned int __do_perform_io(int sqid, int sq_entry)
 						(paddr & PAGE_OFFSET_MASK);
 				} else {
 					paddr_list = memremap(paddr, PAGE_SIZE, MEMREMAP_WT);
-					paddr_list += (paddr & PAGE_OFFSET_MASK);
+					if (paddr_list)
+						paddr_list += (paddr & PAGE_OFFSET_MASK);
 					is_paddr_memremap = true;
+				}
+				if (!paddr_list) {
+					/* Unmapped/garbage PRP list pointer. */
+					NVMEV_ERROR("%s: failed to map PRP list (paddr 0x%llx)\n",
+						    __func__, paddr);
+					break;
 				}
 				paddr = paddr_list[prp2_offs++];
 			}
@@ -94,6 +122,18 @@ static unsigned int __do_perform_io(int sqid, int sq_entry)
 		} else {
 			vaddr = memremap(paddr, PAGE_SIZE, MEMREMAP_WT);
 			is_vaddr_memremap = true;
+		}
+
+		if (!vaddr) {
+			/*
+			 * memremap() of an unmapped/invalid PRP returns NULL (and
+			 * warns in __ioremap_caller); without this check the memcpy
+			 * below is a NULL-pointer write/read. This happens when the
+			 * host transfer length exceeds its mapped data buffer, so
+			 * NVMeVirt walks PRP entries that were never populated.
+			 */
+			NVMEV_ERROR("%s: failed to map PRP (paddr 0x%llx)\n", __func__, paddr);
+			break;
 		}
 
 		io_size = min_t(size_t, remaining, PAGE_SIZE);

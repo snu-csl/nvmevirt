@@ -39,6 +39,8 @@ GRUB_CMDLINE_LINUX="memmap=64G\\\$128G"
 
 This example will reserve 64GiB of physical memory chunk (out of the total 192GiB physical memory) starting from the 128GiB memory offset. You may need to adjust those values depending on the available physical memory size and the desired storage capacity.
 
+Note that on a NUMA machine, memory is not always contiguous across nodes. For example, servers that support CXL may leave large address gaps between NUMA nodes, so the second node’s memory can start at a much higher address than expected. Check the actual memory ranges with `lsmem -o RANGE,SIZE,NODE` and choose an offset that lies within your preferred node.
+
 After changing the `/etc/default/grub` file, you are required to run the following commands to update `grub` and reboot your system.
 
 ```bash
